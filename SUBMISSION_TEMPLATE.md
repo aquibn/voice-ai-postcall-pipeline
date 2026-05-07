@@ -5,6 +5,14 @@
 
 ---
 
+## 0. The Hard Number (Read This First)
+
+**90,000 TPM ÷ 1,500 avg tokens/call = 60 calls/minute = 3,600 calls/hour = 27.8 hours for 100K calls.**
+
+No queue design, no worker count, no infrastructure change eliminates this. It is a provider hard limit. Every design decision below works within this constraint — the goal is to process those 28 hours of work without losing a single task, without starving any customer, and without the dialler ever seeing a binary freeze.
+
+---
+
 ## 1. Assumptions
 
 1. **Provider rate limits are hard, not advisory.** Exceeding them results in HTTP 429 with no grace period. Any design must stay below the limits, not optimistically exceed them and retry.
@@ -305,7 +313,17 @@ One non-breaking addition: the response now includes `correlation_id` (UUID, ign
 
 ---
 
-## 15. What I Would Do With More Time
+## 15. What I Did NOT Build (and Why)
+
+**Two-stage LLM classification** — fast call_stage check (< 100 tokens) before full analysis. Would save ~40% tokens. Did not build it because it requires production data on the call_stage distribution to tune the classification boundary safely. A misclassified "rebook_confirmed" that skips entity extraction loses more revenue than the token cost it saves. This is an optimisation that needs measurement before implementation.
+
+**Temporal / AWS Step Functions migration** — the right long-term answer. Rejected because it requires a week of infrastructure work and a migration path for in-flight tasks. The PostgreSQL task table achieves 80% of the durability benefit with 5% of the complexity. Correct trade-off at this stage.
+
+**Per-campaign Celery queues** — token bucket already isolates customers. Adding queue proliferation on top is redundant complexity without additional isolation benefit at the current scale.
+
+---
+
+## 16. What I Would Do With More Time
 
 1. **Reference-only Celery payloads** (1 day): remove PII from Redis broker by fetching transcript inside the worker. Biggest security gain.
 
@@ -316,3 +334,13 @@ One non-breaking addition: the response now includes `correlation_id` (UUID, ign
 4. **Temporal migration** (1 week): replace Celery + PostgreSQL task table with Temporal for true workflow durability, step-level visibility, and built-in compensation. The current design is the 80% solution.
 
 5. **Token consumption dashboard** (0.5 days): Grafana panel over `interaction_audit_log` showing real-time per-customer token use, queue depth, dead-letter rate. Eliminates the need for Redis manual inspection.
+
+---
+
+## 17. What I Would Ask in the Debrief
+
+**1. Is the 90K TPM limit per API key or per OpenAI organisation?**
+If you have multiple keys, the entire budget model changes — we'd pool across keys instead of blocking against one, and the 28-hour ceiling becomes negotiable. This is the single highest-leverage question in the whole design.
+
+**2. When signal_jobs misses a "rebook_confirmed" call, what is the actual revenue loss per missed conversion?**
+This number should determine the retry budget and SLA for signal_jobs. If a missed WhatsApp follow-up costs ₹500 in lost revenue and we process 10K confirmed rebooking calls per campaign, even a 1% miss rate is ₹50,000 per campaign. That changes whether signal_jobs should be a fire-and-forget or a guaranteed-delivery system.

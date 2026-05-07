@@ -440,11 +440,15 @@ class TestCeleryTask:
         payload = self._make_payload(turns=2)  # 2 turns < threshold of 4
         mock_task = MagicMock()
         mock_task.request.retries = 0
+        mock_task.request.id = "celery-test-id"
 
         with patch("src.tasks.celery_tasks.PostCallProcessor") as MockProc, \
              patch("src.tasks.celery_tasks.trigger_signal_jobs", new_callable=AsyncMock), \
              patch("src.tasks.celery_tasks.update_lead_stage", new_callable=AsyncMock), \
-             patch("src.tasks.celery_tasks.audit_logger"):
+             patch("src.tasks.celery_tasks.audit_logger"), \
+             patch("src.tasks.celery_tasks.task_store") as mock_ts:
+            mock_ts.mark_started = AsyncMock()
+            mock_ts.mark_completed = AsyncMock()
 
             await _process_interaction(mock_task, payload)
 
@@ -480,6 +484,7 @@ class TestCeleryTask:
             call_order.append("llm_end")
             return mock_result
 
+        mock_task.request.id = "celery-test-id"
         mock_processor = MagicMock()
         mock_processor.process_post_call = fake_analysis
 
@@ -487,7 +492,10 @@ class TestCeleryTask:
              patch("src.tasks.celery_tasks.PostCallProcessor", return_value=mock_processor), \
              patch("src.tasks.celery_tasks.trigger_signal_jobs", new_callable=AsyncMock), \
              patch("src.tasks.celery_tasks.update_lead_stage", new_callable=AsyncMock), \
-             patch("src.tasks.celery_tasks.audit_logger"):
+             patch("src.tasks.celery_tasks.audit_logger"), \
+             patch("src.tasks.celery_tasks.task_store") as mock_ts:
+            mock_ts.mark_started = AsyncMock()
+            mock_ts.mark_completed = AsyncMock()
 
             await _process_interaction(mock_task, payload)
 
@@ -520,7 +528,10 @@ class TestCeleryTask:
              patch("src.tasks.celery_tasks.trigger_signal_jobs",
                    new_callable=AsyncMock) as mock_sj, \
              patch("src.tasks.celery_tasks.update_lead_stage", new_callable=AsyncMock), \
-             patch("src.tasks.celery_tasks.audit_logger"):
+             patch("src.tasks.celery_tasks.audit_logger"), \
+             patch("src.tasks.celery_tasks.task_store") as mock_ts:
+            mock_ts.mark_started = AsyncMock()
+            mock_ts.mark_completed = AsyncMock()
 
             await _process_interaction(mock_task, payload)
 
@@ -551,7 +562,10 @@ class TestCeleryTask:
              patch("src.tasks.celery_tasks.PostCallProcessor", return_value=mock_processor), \
              patch("src.tasks.celery_tasks.trigger_signal_jobs", new_callable=AsyncMock), \
              patch("src.tasks.celery_tasks.update_lead_stage", new_callable=AsyncMock), \
-             patch("src.tasks.celery_tasks.audit_logger"):
+             patch("src.tasks.celery_tasks.audit_logger"), \
+             patch("src.tasks.celery_tasks.task_store") as mock_ts:
+            mock_ts.mark_started = AsyncMock()
+            mock_ts.mark_completed = AsyncMock()
 
             # Should complete without raising
             await _process_interaction(mock_task, payload)
@@ -575,8 +589,10 @@ class TestEndpoint:
              patch("src.api.endpoints._update_interaction_status", new_callable=AsyncMock), \
              patch("src.api.endpoints.process_interaction_end_background_task") as mock_task, \
              patch("src.api.endpoints.update_lead_stage", new_callable=AsyncMock), \
-             patch("src.api.endpoints.audit_logger"):
+             patch("src.api.endpoints.audit_logger"), \
+             patch("src.api.endpoints.task_store") as mock_ts:
 
+            mock_ts.create_task = AsyncMock(return_value="task-uuid-001")
             mock_load.return_value = {
                 "id": "iid-001", "lead_id": "lid-001",
                 "campaign_id": "cmp-001", "customer_id": "cust-001",
@@ -619,7 +635,9 @@ class TestEndpoint:
              patch("src.api.endpoints.process_interaction_end_background_task") as mock_task, \
              patch("src.api.endpoints.trigger_signal_jobs", new_callable=AsyncMock), \
              patch("src.api.endpoints.update_lead_stage", new_callable=AsyncMock), \
-             patch("src.api.endpoints.audit_logger"):
+             patch("src.api.endpoints.audit_logger"), \
+             patch("src.api.endpoints.task_store") as mock_ts:
+            mock_ts.create_task = AsyncMock(return_value="task-uuid-001")
 
             mock_load.return_value = {
                 "id": "iid-001", "lead_id": "lid-001",

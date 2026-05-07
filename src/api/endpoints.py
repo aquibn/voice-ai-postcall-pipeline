@@ -44,6 +44,7 @@ from src.services.audit_logger import (
     EVENT_SHORT_CALL_FAST_PATH,
 )
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
+from src.services import task_store
 from src.tasks.celery_tasks import process_interaction_end_background_task
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,18 @@ async def end_interaction(
                 "exotel_account_id": interaction.get("exotel_account_id"),
                 "correlation_id": correlation_id,
             }
+
+            # Create the durable task row BEFORE enqueuing into Celery.
+            # If the worker picks up the task before this insert completes
+            # (race), mark_started() will upsert. If Celery broker restarts
+            # before the worker picks it up, the row still exists for recovery.
+            await task_store.create_task(
+                interaction_id=str(interaction_id),
+                customer_id=interaction["customer_id"],
+                campaign_id=interaction["campaign_id"],
+                correlation_id=correlation_id,
+                payload=celery_payload,
+            )
 
             task = process_interaction_end_background_task.apply_async(
                 args=[celery_payload],

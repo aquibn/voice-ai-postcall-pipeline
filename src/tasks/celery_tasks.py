@@ -48,6 +48,7 @@ from src.services.rate_limiter import RateLimitedError
 from src.services.recording import fetch_and_upload_recording
 from src.services.retry_queue import retry_queue
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
+from src.services import task_store
 from src.tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,10 @@ async def _process_interaction(task, payload: Dict[str, Any]) -> None:
     correlation_id = payload.get("correlation_id", "")
     customer_id = payload.get("customer_id", "")
     campaign_id = payload.get("campaign_id", "")
+
+    # Mark IN_PROGRESS in the durable task table — this is what makes crash
+    # recovery possible. The recovery job finds stale IN_PROGRESS rows.
+    await task_store.mark_started(interaction_id, task.request.id or "")
 
     audit_logger.log(
         EVENT_TASK_STARTED,
@@ -243,6 +248,13 @@ async def _process_interaction(task, payload: Dict[str, Any]) -> None:
         )
         logger.warning("lead_stage_update_failed", extra={"interaction_id": interaction_id, "error": str(e)})
 
+    # Mark COMPLETED in the durable task table.
+    await task_store.mark_completed(
+        interaction_id=interaction_id,
+        tokens_actual=result.tokens_used,
+        call_stage=result.call_stage,
+    )
+
     audit_logger.log(
         EVENT_TASK_COMPLETED,
         interaction_id=interaction_id,
@@ -282,8 +294,14 @@ async def _finish_short_call(ctx: PostCallContext) -> None:
 
 
 async def _dead_letter(payload: Dict[str, Any], error: str) -> None:
+    interaction_id = payload["interaction_id"]
+
+    # Write terminal state to PostgreSQL — this is the replayable record.
+    # An operator can set status back to QUEUED to re-process.
+    await task_store.mark_dead_letter(interaction_id, error)
+
     await retry_queue.enqueue_retry(
-        interaction_id=payload["interaction_id"],
+        interaction_id=interaction_id,
         error=error,
         payload=payload,
         error_type="permanent",
@@ -291,7 +309,7 @@ async def _dead_letter(payload: Dict[str, Any], error: str) -> None:
     )
     audit_logger.log(
         EVENT_TASK_DEAD_LETTERED,
-        interaction_id=payload["interaction_id"],
+        interaction_id=interaction_id,
         correlation_id=payload.get("correlation_id", ""),
         customer_id=payload.get("customer_id", ""),
         campaign_id=payload.get("campaign_id", ""),
