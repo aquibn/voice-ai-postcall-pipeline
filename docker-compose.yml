@@ -12,6 +12,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./data/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - ./data/schema_v2.sql:/docker-entrypoint-initdb.d/02-schema_v2.sql
 
   redis:
     image: redis:7-alpine

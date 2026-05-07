@@ -1,167 +1,143 @@
 """
-PostCallCircuitBreaker — Tries to protect the LLM API from overload.
+Proportional capacity signal for the outbound dialler.
 
-The idea was sound: if we're sending too many LLM requests, slow down new
-calls before the provider starts returning 429s. The execution is too blunt.
+What changed and why
+--------------------
+The old circuit breaker had a single binary state: open or closed.  At 90%
+RPM usage it froze the dialler for 30 minutes.  Two problems:
 
-Current behaviour:
-  - Checks RPM usage against LLM_REQUESTS_PER_MINUTE
-  - If usage >= 90%: freeze the dialler for the agent for 1800 seconds
-  - The dialler checks this before dispatching new calls
+  1. It measured requests/min, not tokens/min — a campaign with long transcripts
+     would saturate the token limit long before the RPM counter tripped.
 
-Problems:
-  1. Binary response. 89% capacity: full speed. 90%: complete stop for 30 minutes.
-     There's no middle gear — no "slow down a bit", no "pause for 5 seconds".
+  2. Freezing is the worst possible response to capacity pressure.  The dialler
+     makes no money while frozen.  What we actually want is fewer calls dispatched
+     at a slower pace, not zero calls for 30 minutes.
 
-  2. Wrong granularity. Freezes at agent_id level. If one campaign is consuming
-     all the LLM quota, every agent — across all customers — hits the freeze.
+New design
+----------
+check_capacity() returns a CapacitySignal with:
+  - capacity_ratio: how full the global token bucket is (0.0 = idle, 1.0 = at limit)
+  - recommended_dispatch_delay_ms: how long to wait before the NEXT call dispatch
+  - is_healthy: False only if the LLM provider is actively returning 429s
 
-  3. Measuring the wrong thing. This tracks in-flight Celery tasks via an RPM
-     counter. But LLM providers rate-limit on tokens/minute, not requests/minute.
-     A 10-turn conversation uses 3× the tokens of a 3-turn one. The circuit
-     breaker doesn't know that.
+The dialler uses recommended_dispatch_delay_ms as a sleep between dispatches.
+At 70% usage the delay is 0 ms (full speed).  At 95% it is 5 000 ms (one call
+per 5 s).  The dialler never completely freezes; it just slows down proportionally.
 
-  4. The counter is written by record_postcall_start(), which is called after
-     deciding to fire the LLM request — not before. By the time the breaker
-     could trip, the requests are already in flight.
-
-  5. No visibility. The dialler just sees "circuit open". It doesn't know if it's
-     because of a genuine quota issue or a transient Redis blip that made the
-     counter stale.
-
-Consider: what would a system look like where the dialler doesn't freeze at all,
-but instead naturally dispatches fewer calls when LLM capacity is constrained?
-The capacity signal already exists — it just needs to be used differently.
+Per-customer visibility
+-----------------------
+The signal includes per-customer capacity so the dialler can prioritise customers
+with headroom over customers who have exhausted their budget.
 """
 
 import logging
 import time
-from dataclasses import dataclass
-from typing import Dict, Optional
+from dataclasses import dataclass, field
+from typing import Optional
 
 from src.config import settings
+from src.services.rate_limiter import rate_limiter
 from src.utils.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
+_PROVIDER_429_KEY = "llm:provider:429_until"
+
 
 @dataclass
-class CircuitState:
-    agent_id: str
-    is_open: bool = False
-    opened_at: Optional[float] = None
-    freeze_until: Optional[float] = None
-    consecutive_failures: int = 0
-    # consecutive_failures is tracked but never used in trip logic.
-    # It was intended for a half-open state that never got implemented.
+class CapacitySignal:
+    capacity_ratio: float             # 0.0–1.0, based on token consumption
+    recommended_dispatch_delay_ms: int  # 0 = dispatch freely
+    is_healthy: bool                  # False = provider is rate-limiting us right now
+    customer_capacity_ratios: dict = field(default_factory=dict)
 
 
-class PostCallCircuitBreaker:
+class CapacityMonitor:
     """
-    Checks whether the dialler should be allowed to make a new call.
-    Called by the dialler before dispatching each outbound call.
-
-    The Redis key `llm:postcall:rpm` is the shared state between this
-    circuit breaker and the post-call workers. Workers increment it when
-    they start an LLM request. The TTL of 60 seconds means it naturally
-    decays — but if workers crash mid-request, they may not decrement it,
-    causing the counter to be permanently inflated until TTL expires.
+    Reads the token bucket state and translates it into a dispatch signal.
+    Stateless — all persistent state lives in Redis.
     """
 
-    def __init__(self):
-        self._states: Dict[str, CircuitState] = {}
-        self._capacity_threshold = settings.CIRCUIT_BREAKER_CAPACITY_THRESHOLD
-        self._freeze_seconds = settings.CIRCUIT_BREAKER_FREEZE_SECONDS
-
-    async def check_capacity(self, agent_id: str) -> bool:
+    async def check_capacity(self, customer_id: Optional[str] = None) -> CapacitySignal:
         """
-        Returns True if the agent is allowed to make a new call.
-
-        Called by the dialler. NOT called by the post-call workers —
-        they fire LLM requests unconditionally.
+        Return the current capacity signal.  The dialler calls this before each
+        outbound call dispatch to decide whether (and how long) to wait.
         """
-        state = self._states.get(agent_id)
+        ratio = await rate_limiter.get_global_capacity_ratio()
+        delay = self._delay_for_ratio(ratio)
+        healthy = await self._is_provider_healthy()
 
-        if state and state.is_open:
-            if time.time() < state.freeze_until:
-                logger.warning(
-                    "circuit_breaker_open",
-                    extra={
-                        "agent_id": agent_id,
-                        "freeze_remaining_s": round(state.freeze_until - time.time()),
-                    },
-                )
-                return False
-            # Freeze expired — reset without checking whether the underlying
-            # cause (LLM overload) has actually resolved.
-            state.is_open = False
-            state.consecutive_failures = 0
-            logger.info("circuit_breaker_closed", extra={"agent_id": agent_id})
+        if not healthy:
+            # Provider is actively 429-ing; slow to a trickle.
+            delay = max(delay, 10_000)
 
-        current_rpm = int(await redis_client.get("llm:postcall:rpm") or 0)
-        max_rpm = settings.LLM_REQUESTS_PER_MINUTE
-
-        # This is requests-per-minute, not tokens-per-minute.
-        # A campaign with long transcripts will hit the token limit first,
-        # but this check won't see it until RPM also spikes.
-        usage_ratio = current_rpm / max_rpm if max_rpm > 0 else 0
-
-        if usage_ratio >= self._capacity_threshold:
-            self._trip(agent_id)
-            return False
-
-        return True
-
-    def _trip(self, agent_id: str):
-        """
-        Open the circuit breaker for agent_id for CIRCUIT_BREAKER_FREEZE_SECONDS.
-
-        Logs an error but provides no context about WHY it tripped — the on-call
-        engineer sees "circuit_breaker_tripped" and has to go dig in Redis to
-        figure out whether it was LLM quota, a Celery backlog, or a Redis glitch.
-        """
-        now = time.time()
-        state = CircuitState(
-            agent_id=agent_id,
-            is_open=True,
-            opened_at=now,
-            freeze_until=now + self._freeze_seconds,
+        signal = CapacitySignal(
+            capacity_ratio=ratio,
+            recommended_dispatch_delay_ms=delay,
+            is_healthy=healthy,
         )
-        self._states[agent_id] = state
 
+        if customer_id:
+            signal.customer_capacity_ratios[customer_id] = await self._customer_ratio(customer_id)
+
+        if ratio > settings.CAPACITY_HIGH_THRESHOLD:
+            logger.warning(
+                "capacity_high",
+                extra={
+                    "capacity_ratio": round(ratio, 3),
+                    "recommended_delay_ms": delay,
+                    "customer_id": customer_id,
+                },
+            )
+
+        return signal
+
+    def _delay_for_ratio(self, ratio: float) -> int:
+        low = settings.CAPACITY_LOW_THRESHOLD
+        high = settings.CAPACITY_HIGH_THRESHOLD
+
+        if ratio <= low:
+            return 0
+
+        if ratio >= high:
+            return 5_000
+
+        # Linear interpolation between LOW (0 ms) and HIGH (5 000 ms).
+        progress = (ratio - low) / (high - low)
+        return int(progress * 5_000)
+
+    async def _customer_ratio(self, customer_id: str) -> float:
+        """Fraction of the customer's own budget that has been consumed."""
+        data = await redis_client.hmget(f"llm:bucket:customer:{customer_id}", "tokens", "last_ms")
+        if data[0] is None:
+            return 0.0
+        from src.services.rate_limiter import rate_limiter as rl
+        cap = await rl._customer_capacity(customer_id)
+        burst_cap = int(cap * settings.LLM_TOKEN_BUCKET_BURST_MULTIPLIER)
+        remaining = float(data[0])
+        return max(0.0, min(1.0, 1.0 - remaining / burst_cap))
+
+    async def record_provider_429(self, retry_after_seconds: int = 60) -> None:
+        """
+        Called when the LLM provider returns HTTP 429.
+        Sets a flag that check_capacity() reads to advise the dialler to slow down.
+        """
+        until = int(time.time()) + retry_after_seconds
+        await redis_client.set(_PROVIDER_429_KEY, until, ex=retry_after_seconds + 10)
         logger.error(
-            "circuit_breaker_tripped",
-            extra={
-                "agent_id": agent_id,
-                "freeze_seconds": self._freeze_seconds,
-                "capacity_threshold": self._capacity_threshold,
-                # Would be useful to also log: current_rpm, current_tpm,
-                # queue_depth, and which customer's calls triggered the spike.
-                # None of that is available here.
-            },
+            "llm_provider_429",
+            extra={"retry_after_seconds": retry_after_seconds, "until": until},
         )
 
-    async def record_postcall_start(self):
-        """
-        Increment the RPM counter when a post-call LLM request starts.
-
-        This runs AFTER we've decided to fire the request, so it's a
-        measurement, not a gate. The dialler reads this counter to make
-        dispatch decisions — there's a lag between when requests go out
-        and when the counter updates.
-        """
-        await redis_client.incr("llm:postcall:rpm")
-        await redis_client.expire("llm:postcall:rpm", 60)
-
-    async def record_postcall_end(self):
-        """
-        Decrement the RPM counter when the LLM request completes.
-
-        If the worker crashes between start and end, the counter stays
-        inflated until the 60-second TTL expires. During that window,
-        the circuit breaker may trip unnecessarily.
-        """
-        await redis_client.decr("llm:postcall:rpm")
+    async def _is_provider_healthy(self) -> bool:
+        val = await redis_client.get(_PROVIDER_429_KEY)
+        if val is None:
+            return True
+        until = int(val)
+        return time.time() >= until
 
 
-circuit_breaker = PostCallCircuitBreaker()
+capacity_monitor = CapacityMonitor()
+
+# Keep the old name so existing dialler code that imports circuit_breaker doesn't break.
+circuit_breaker = capacity_monitor
