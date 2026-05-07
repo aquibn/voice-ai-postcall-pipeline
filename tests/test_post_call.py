@@ -585,12 +585,17 @@ class TestEndpoint:
 
         client = TestClient(app)
 
+        mock_redis = AsyncMock()
+        mock_redis.set = AsyncMock(return_value=True)   # nx=True → new key → process
+        mock_redis.get = AsyncMock(return_value=None)
+
         with patch("src.api.endpoints._load_interaction", new_callable=AsyncMock) as mock_load, \
              patch("src.api.endpoints._update_interaction_status", new_callable=AsyncMock), \
              patch("src.api.endpoints.process_interaction_end_background_task") as mock_task, \
              patch("src.api.endpoints.update_lead_stage", new_callable=AsyncMock), \
              patch("src.api.endpoints.audit_logger"), \
-             patch("src.api.endpoints.task_store") as mock_ts:
+             patch("src.api.endpoints.task_store") as mock_ts, \
+             patch("src.utils.redis_client.redis_client", mock_redis):
 
             mock_ts.create_task = AsyncMock(return_value="task-uuid-001")
             mock_load.return_value = {
@@ -630,13 +635,18 @@ class TestEndpoint:
 
         client = TestClient(app)
 
+        mock_redis2 = AsyncMock()
+        mock_redis2.set = AsyncMock(return_value=True)
+        mock_redis2.get = AsyncMock(return_value=None)
+
         with patch("src.api.endpoints._load_interaction", new_callable=AsyncMock) as mock_load, \
              patch("src.api.endpoints._update_interaction_status", new_callable=AsyncMock), \
              patch("src.api.endpoints.process_interaction_end_background_task") as mock_task, \
              patch("src.api.endpoints.trigger_signal_jobs", new_callable=AsyncMock), \
              patch("src.api.endpoints.update_lead_stage", new_callable=AsyncMock), \
              patch("src.api.endpoints.audit_logger"), \
-             patch("src.api.endpoints.task_store") as mock_ts:
+             patch("src.api.endpoints.task_store") as mock_ts, \
+             patch("src.utils.redis_client.redis_client", mock_redis2):
             mock_ts.create_task = AsyncMock(return_value="task-uuid-001")
 
             mock_load.return_value = {

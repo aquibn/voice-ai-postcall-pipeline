@@ -43,6 +43,7 @@ from src.services.audit_logger import (
     EVENT_TASK_ENQUEUED,
     EVENT_SHORT_CALL_FAST_PATH,
 )
+from src.services.circuit_breaker import capacity_monitor
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
 from src.services import task_store
 from src.tasks.celery_tasks import process_interaction_end_background_task
@@ -83,6 +84,30 @@ async def end_interaction(
     correlation_id = str(uuid4())
 
     try:
+        # Idempotency guard: Exotel retries the webhook if we don't respond
+        # within 5 seconds. Without this check, a slow DB write could cause
+        # the same interaction to be enqueued and processed twice.
+        from src.utils.redis_client import redis_client as _redis
+        idempotency_key = f"webhook:processed:{interaction_id}"
+        already_processed = await _redis.set(
+            idempotency_key, correlation_id, ex=3600, nx=True
+        )
+        if not already_processed:
+            existing_correlation_id = await _redis.get(idempotency_key)
+            logger.info(
+                "webhook_duplicate_suppressed",
+                extra={
+                    "interaction_id": str(interaction_id),
+                    "original_correlation_id": existing_correlation_id,
+                },
+            )
+            return InteractionEndResponse(
+                status="ok",
+                interaction_id=str(interaction_id),
+                message="Already processing",
+                correlation_id=existing_correlation_id or correlation_id,
+            )
+
         interaction = await _load_interaction(interaction_id)
 
         if not interaction:
@@ -244,6 +269,24 @@ async def _load_interaction(interaction_id: UUID) -> Optional[Dict[str, Any]]:
                 {"role": "customer", "content": "Thank you, bye."},
             ]
         },
+    }
+
+
+@router.get("/capacity")
+async def get_capacity(customer_id: Optional[str] = None):
+    """
+    Dialler polls this before dispatching each call.
+    Returns recommended_dispatch_delay_ms — how long to wait before next call.
+
+    This is the API surface for the proportional backpressure signal.
+    The dialler reads this; it never sees a binary freeze.
+    """
+    signal = await capacity_monitor.check_capacity(customer_id)
+    return {
+        "capacity_ratio": round(signal.capacity_ratio, 3),
+        "recommended_dispatch_delay_ms": signal.recommended_dispatch_delay_ms,
+        "is_healthy": signal.is_healthy,
+        "customer_capacity_ratios": signal.customer_capacity_ratios,
     }
 
 

@@ -111,13 +111,28 @@ async def recover_stale_tasks() -> int:
     return recovered
 
 
-# Celery Beat task: run recovery every 5 minutes (catches crashes between restarts)
+# ── Celery Beat tasks ─────────────────────────────────────────────────────────
+
 @celery_app.task(name="periodic_stale_task_recovery")
 def periodic_stale_task_recovery():
+    """Beat task: re-enqueue crashed IN_PROGRESS tasks every 5 minutes."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
         count = loop.run_until_complete(recover_stale_tasks())
         return {"recovered": count}
+    finally:
+        loop.close()
+
+
+@celery_app.task(name="promote_ready_retries")
+def promote_ready_retries():
+    """Beat task: move due retries from scheduled set to ready list every 10s."""
+    from src.services.retry_queue import retry_queue as rq
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        count = loop.run_until_complete(rq.promote_ready())
+        return {"promoted": count}
     finally:
         loop.close()
